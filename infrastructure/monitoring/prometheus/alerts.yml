@@ -1,0 +1,50 @@
+groups:
+  - name: crm_cloud_native_alerts
+    rules:
+      - alert: MicroserviceDown
+        expr: up{job=~"auth-service|customer-service|sales-service|notification-service"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Microservice {{ $labels.job }} indisponible"
+          description: "Le service {{ $labels.job }} ne répond plus au scraping Prometheus depuis plus de 30 secondes."
+
+      - alert: HighHttpErrorRate
+        expr: |
+          sum by (job) (rate(http_requests_total{status=~"5.."}[2m]))
+          /
+          clamp_min(sum by (job) (rate(http_requests_total[2m])), 0.001) > 0.05
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Taux d'erreur HTTP 5xx élevé sur {{ $labels.job }}"
+          description: "Plus de 5% des requêtes retournent une erreur serveur 5xx."
+
+      - alert: HighHttpLatencyP95
+        expr: histogram_quantile(0.95, sum by (le, job) (rate(http_request_duration_seconds_bucket[2m]))) > 1.0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Latence p95 élevée sur {{ $labels.job }}"
+          description: "Le 95e percentile du temps de réponse dépasse 1 seconde."
+
+      - alert: DaprEventsFailed
+        expr: increase(crm_events_consumed_total{status=~"error|invalid"}[5m]) > 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Échecs de consommation d'événements Dapr"
+          description: "Plus de 3 événements en échec ou invalides détectés sur notification-service en 5 minutes."
+
+      - alert: HighProcessMemory
+        expr: process_resident_memory_bytes > 180 * 1024 * 1024
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Consommation mémoire élevée sur {{ $labels.job }}"
+          description: "La mémoire résidente dépasse 180 Mo."
