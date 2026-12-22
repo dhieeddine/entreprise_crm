@@ -1,0 +1,302 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: crm-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-crm_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_dev_password}
+      POSTGRES_DB: postgres
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - crm_pgdata:/var/lib/postgresql/data
+      - ./infrastructure/docker/postgres/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crm_admin} -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 256m
+    networks:
+      - crm-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: crm-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - crm_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    mem_limit: 64m
+    networks:
+      - crm-net
+
+  auth-service:
+    build:
+      context: ./services/auth-service
+    container_name: crm-auth-service
+    restart: unless-stopped
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8001"
+    environment:
+      DATABASE_URL: ${AUTH_DB_URL:-postgresql://crm_admin:changeme_dev_password@postgres:5432/auth_db}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-only-secret-key-change-before-production-min-32-chars}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-60}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8001:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 192m
+    networks:
+      - crm-net
+
+  customer-service:
+    build:
+      context: ./services/customer-service
+    container_name: crm-customer-service
+    restart: unless-stopped
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8002"
+    environment:
+      DATABASE_URL: ${CUSTOMER_DB_URL:-postgresql://crm_admin:changeme_dev_password@postgres:5432/customer_db}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-only-secret-key-change-before-production-min-32-chars}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DAPR_HTTP_PORT: 3500
+      DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
+      SALES_SERVICE_APP_ID: ${SALES_SERVICE_APP_ID:-sales-service}
+    ports:
+      - "8002:8002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 192m
+    networks:
+      - crm-net
+
+  customer-service-dapr:
+    image: daprio/daprd:1.14.4
+    container_name: crm-customer-service-dapr
+    restart: unless-stopped
+    command:
+      [
+        "./daprd",
+        "-app-id", "customer-service",
+        "-app-port", "8002",
+        "-dapr-http-port", "3500",
+        "-dapr-grpc-port", "50001",
+        "-resources-path", "/components"
+      ]
+    volumes:
+      - ./infrastructure/dapr:/components:ro
+    depends_on:
+      - customer-service
+      - redis
+    network_mode: "service:customer-service"
+    mem_limit: 96m
+
+  sales-service:
+    build:
+      context: ./services/sales-service
+    container_name: crm-sales-service
+    restart: unless-stopped
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8003"
+    environment:
+      DATABASE_URL: ${SALES_DB_URL:-postgresql://crm_admin:changeme_dev_password@postgres:5432/sales_db}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-only-secret-key-change-before-production-min-32-chars}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DAPR_HTTP_PORT: 3500
+      DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
+    ports:
+      - "8003:8003"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 192m
+    networks:
+      - crm-net
+
+  sales-service-dapr:
+    image: daprio/daprd:1.14.4
+    container_name: crm-sales-service-dapr
+    restart: unless-stopped
+    command:
+      [
+        "./daprd",
+        "-app-id", "sales-service",
+        "-app-port", "8003",
+        "-dapr-http-port", "3500",
+        "-dapr-grpc-port", "50001",
+        "-resources-path", "/components"
+      ]
+    volumes:
+      - ./infrastructure/dapr:/components:ro
+    depends_on:
+      - sales-service
+      - redis
+    network_mode: "service:sales-service"
+    mem_limit: 96m
+
+  notification-service:
+    build:
+      context: ./services/notification-service
+    container_name: crm-notification-service
+    restart: unless-stopped
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8004"
+    environment:
+      DATABASE_URL: ${NOTIFICATION_DB_URL:-postgresql://crm_admin:changeme_dev_password@postgres:5432/notification_db}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-only-secret-key-change-before-production-min-32-chars}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DAPR_PUBSUB_NAME: ${DAPR_PUBSUB_NAME:-pubsub}
+    ports:
+      - "8004:8004"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8004/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: 192m
+    networks:
+      - crm-net
+
+  notification-service-dapr:
+    image: daprio/daprd:1.14.4
+    container_name: crm-notification-service-dapr
+    restart: unless-stopped
+    command:
+      [
+        "./daprd",
+        "-app-id", "notification-service",
+        "-app-port", "8004",
+        "-dapr-http-port", "3500",
+        "-dapr-grpc-port", "50001",
+        "-resources-path", "/components"
+      ]
+    volumes:
+      - ./infrastructure/dapr:/components:ro
+    depends_on:
+      - notification-service
+      - redis
+    network_mode: "service:notification-service"
+    mem_limit: 96m
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_AUTH_API_URL: ${VITE_AUTH_API_URL:-http://localhost:8001}
+        VITE_CUSTOMER_API_URL: ${VITE_CUSTOMER_API_URL:-http://localhost:8002}
+        VITE_SALES_API_URL: ${VITE_SALES_API_URL:-http://localhost:8003}
+        VITE_NOTIFICATION_API_URL: ${VITE_NOTIFICATION_API_URL:-http://localhost:8004}
+    container_name: crm-frontend
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      - auth-service
+      - customer-service
+      - sales-service
+      - notification-service
+    mem_limit: 128m
+    networks:
+      - crm-net
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: crm-prometheus
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infrastructure/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=3d"
+    mem_limit: 256m
+    networks:
+      - crm-net
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: crm-grafana
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin_crm_dev}
+    volumes:
+      - ./infrastructure/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+    mem_limit: 192m
+    networks:
+      - crm-net
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    container_name: crm-jaeger
+    profiles: ["tracing"]
+    restart: unless-stopped
+    ports:
+      - "16686:16686"
+      - "4317:4317"
+      - "4318:4318"
+    mem_limit: 256m
+    networks:
+      - crm-net
+
+volumes:
+  crm_pgdata:
+  crm_redisdata:
+
+networks:
+  crm-net:
+    driver: bridge
