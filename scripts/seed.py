@@ -5,13 +5,24 @@ Insère :
 - 10 clients via customer-service API
 - 15 opportunités via sales-service API (générant de vraies notifications via Dapr Pub/Sub)
 """
+import json
 import os
+import subprocess
 import sys
+from dotenv import load_dotenv
 import httpx
 import psycopg2
 from pwdlib import PasswordHash
 
-AUTH_DB_URL = os.getenv("AUTH_DB_URL", "postgresql://crm_admin:changeme_dev_password@localhost:5432/auth_db")
+load_dotenv()
+
+POSTGRES_USER = os.getenv("POSTGRES_USER", "crm_admin")
+POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "changeme_dev_password")
+POSTGRES_PORT = os.getenv("POSTGRES_PORT", "5432")
+AUTH_DB_URL = os.getenv(
+    "AUTH_DB_URL_HOST",
+    f"postgresql://{POSTGRES_USER}:{POSTGRES_PASSWORD}@localhost:{POSTGRES_PORT}/auth_db",
+)
 AUTH_API = os.getenv("VITE_AUTH_API_URL", "http://localhost:8001")
 CUSTOMER_API = os.getenv("VITE_CUSTOMER_API_URL", "http://localhost:8002")
 SALES_API = os.getenv("VITE_SALES_API_URL", "http://localhost:8003")
@@ -56,32 +67,74 @@ DEMO_OPPORTUNITIES = [
 ]
 
 
+def ensure_users_via_docker() -> dict[str, int]:
+    """Fallback fiable si un PostgreSQL local Windows occupe déjà le port 5432."""
+    users_payload = [
+        (email, password_hash.hash(raw_pwd), full_name, role)
+        for email, raw_pwd, full_name, role in DEMO_USERS
+    ]
+    py_script = (
+        "import json, os, psycopg2; "
+        "users = json.loads(os.environ['SEED_USERS']); "
+        "conn = psycopg2.connect(os.environ['DATABASE_URL']); "
+        "ids = {}; "
+        "cur = conn.cursor(); "
+        "[cur.execute('SELECT id FROM users WHERE email = %s', (e,)) or "
+        "(ids.__setitem__(e, cur.fetchone()[0]) if cur.rowcount else "
+        "(cur.execute('INSERT INTO users (email, hashed_password, full_name, role, is_active, created_at, updated_at) "
+        "VALUES (%s, %s, %s, %s, true, NOW(), NOW()) RETURNING id', (e, h, n, r)), "
+        "ids.__setitem__(e, cur.fetchone()[0]))) "
+        "for e, h, n, r in users]; "
+        "conn.commit(); conn.close(); print(json.dumps(ids))"
+    )
+    res = subprocess.run(
+        [
+            "docker",
+            "exec",
+            "-e",
+            f"SEED_USERS={json.dumps(users_payload)}",
+            "crm-auth-service",
+            "python",
+            "-c",
+            py_script,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(res.stdout.strip())
+
+
 def ensure_users_in_db() -> dict[str, int]:
     """Insère les 3 utilisateurs de démo s'ils n'existent pas encore."""
-    conn = psycopg2.connect(AUTH_DB_URL)
-    user_ids: dict[str, int] = {}
     try:
-        with conn.cursor() as cur:
-            for email, raw_pwd, full_name, role in DEMO_USERS:
-                cur.execute("SELECT id FROM users WHERE email = %s", (email,))
-                row = cur.fetchone()
-                if row:
-                    user_ids[email] = row[0]
-                else:
-                    hashed = password_hash.hash(raw_pwd)
-                    cur.execute(
-                        """
-                        INSERT INTO users (email, hashed_password, full_name, role, is_active, created_at, updated_at)
-                        VALUES (%s, %s, %s, %s, true, NOW(), NOW())
-                        RETURNING id
-                        """,
-                        (email, hashed, full_name, role),
-                    )
-                    user_ids[email] = cur.fetchone()[0]
-        conn.commit()
-    finally:
-        conn.close()
-    return user_ids
+        conn = psycopg2.connect(AUTH_DB_URL)
+        user_ids: dict[str, int] = {}
+        try:
+            with conn.cursor() as cur:
+                for email, raw_pwd, full_name, role in DEMO_USERS:
+                    cur.execute("SELECT id FROM users WHERE email = %s", (email,))
+                    row = cur.fetchone()
+                    if row:
+                        user_ids[email] = row[0]
+                    else:
+                        hashed = password_hash.hash(raw_pwd)
+                        cur.execute(
+                            """
+                            INSERT INTO users (email, hashed_password, full_name, role, is_active, created_at, updated_at)
+                            VALUES (%s, %s, %s, %s, true, NOW(), NOW())
+                            RETURNING id
+                            """,
+                            (email, hashed, full_name, role),
+                        )
+                        user_ids[email] = cur.fetchone()[0]
+            conn.commit()
+        finally:
+            conn.close()
+        return user_ids
+    except Exception:
+        print("[Seed] Connexion directe PostgreSQL indisponible, bascule via conteneur crm-auth-service...")
+        return ensure_users_via_docker()
 
 
 def main() -> int:
