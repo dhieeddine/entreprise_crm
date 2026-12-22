@@ -1,0 +1,50 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: invoice-service
+  namespace: crm
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: invoice-service
+  template:
+    metadata:
+      labels:
+        app: invoice-service
+      annotations:
+        dapr.io/enabled: "true"
+        dapr.io/app-id: "invoice-service"
+        dapr.io/app-port: "8005"
+    spec:
+      containers:
+        - name: invoice-service
+          image: crm/invoice-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8005
+          resources:
+            requests:
+              cpu: "25m"
+              memory: "64Mi"
+            limits:
+              cpu: "150m"
+              memory: "128Mi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8005
+            initialDelaySeconds: 10
+            periodSeconds: 15
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: invoice-service
+  namespace: crm
+spec:
+  selector:
+    app: invoice-service
+  ports:
+    - port: 8005
+      targetPort: 8005
